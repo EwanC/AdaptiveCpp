@@ -305,6 +305,12 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
     Args.push_back("--cluster-pod-kernel-args=0");
   }
 
+  // Lets clspv honor the 'contract' fast-math flag of individual instructions
+  // (FMA contraction) without allowing reassociation.
+  if (FloatControls2) {
+    Args.push_back("-spv-khr-float-controls2");
+  }
+
   if (!MaxPushConstantSize.empty()) {
     Args.push_back("-max-pushconstant-size=" + MaxPushConstantSize);
   }
@@ -365,6 +371,11 @@ bool LLVMToCLSPVTranslator::applyBuildOption(const std::string &Option,
 
   if (Option == "-device-name") {
     this->DeviceName = Value;
+    return true;
+  }
+
+  if (Option == "-float-controls2") {
+    this->FloatControls2 = (Value == "1");
     return true;
   }
 

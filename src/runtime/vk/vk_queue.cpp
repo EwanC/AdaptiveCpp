@@ -882,6 +882,9 @@ result vk_queue::submit_sscp_kernel_from_code_object(
         "-max-ubo-size",
         std::to_string(_dev_ctx->get_max_uniform_buffer_range()));
     raw_translator->setBuildOption("-device-name", _dev_ctx->get_device_name());
+    if (_dev_ctx->supports_float_controls2()) {
+      raw_translator->setBuildOption("-float-controls2", std::string{"1"});
+    }
 
     // Lower kernels to SPIR-V
     bool enable_dead_arg_elimination = kernel_names.size() == 1;

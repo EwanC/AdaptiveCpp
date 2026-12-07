@@ -48,6 +48,7 @@ private:
   std::string MaxPushConstantSize;
   std::string MaxUniformBufferRange;
   std::string DeviceName;
+  bool FloatControls2 = false;
 };
 
 } // namespace compiler

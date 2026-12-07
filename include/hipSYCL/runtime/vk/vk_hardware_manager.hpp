@@ -49,6 +49,7 @@ enum extension_bits : uint16_t {
   khr_calibrated_timestamps = 1 << 1,
   ext_calibrated_timestamps = 1 << 2,
   ext_subgroup_size_control = 1 << 3,
+  khr_shader_float_controls2 = 1 << 4,
 };
 } // namespace vk_device_extensions
 
@@ -104,6 +105,10 @@ public:
   uint32_t get_timestamp_valid_bits() const { return _timestamp_valid_bits; }
   uint16_t get_phys_dev_features() const { return _physical_dev_features; }
 
+  // Whether the device was created with shaderFloatControls2 enabled, so that
+  // kernels may use SPV_KHR_float_controls2.
+  bool supports_float_controls2() const { return _float_controls2; }
+
   bool are_extensions_enabled(uint16_t bits) const {
     return (bits & _enabled_extensions) == bits;
   }
@@ -121,6 +126,7 @@ private:
   size_t _subgroup_size{};
   uint32_t _max_subgroup_size{};
   bool _subgroup_size_selection = false;
+  bool _float_controls2 = false;
   size_t _max_num_subgroups{};
   size_t _max_alloc_size{};
 

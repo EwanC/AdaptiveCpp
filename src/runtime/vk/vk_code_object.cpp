@@ -594,6 +594,9 @@ static void verify_spv_capabilities(const uint16_t phys_dev_features,
     case spv::CapabilityShader:
     case spv::CapabilityPhysicalStorageBufferAddresses:
       break;
+    // Only requested from clspv for devices with shaderFloatControls2
+    case spv::CapabilityFloatControls2:
+      break;
     case spv::CapabilityInt8:
       check_support(vk_device_features::shaderInt8,
                     "SPIR-V Capability Int8 not supported by device");

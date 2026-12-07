@@ -158,6 +158,25 @@ vk_hardware_context::vk_hardware_context(
     }
   }
 
+  // Float controls 2 lets kernels allow contraction (FMA) of individual
+  // floating point operations without allowing reassociation. The feature is
+  // core in Vulkan 1.4 and available through VK_KHR_shader_float_controls2 on
+  // older devices.
+  if (_properties.apiVersion >= VK_API_VERSION_1_4 ||
+      is_ext_supported(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME)) {
+    auto supported =
+        phys_device
+            .getFeatures2<vk::PhysicalDeviceFeatures2,
+                          vk::PhysicalDeviceShaderFloatControls2FeaturesKHR>();
+    _float_controls2 =
+        supported.get<vk::PhysicalDeviceShaderFloatControls2FeaturesKHR>()
+            .shaderFloatControls2;
+    if (_float_controls2 && _properties.apiVersion < VK_API_VERSION_1_4) {
+      enable_ext(VK_KHR_SHADER_FLOAT_CONTROLS_2_EXTENSION_NAME,
+                 vk_device_extensions::khr_shader_float_controls2);
+    }
+  }
+
   if (auto num_dev_extensions = enable_ext_names.size();
       num_dev_extensions != 0) {
     dev_create_info.setEnabledExtensionCount(num_dev_extensions);
@@ -167,16 +186,24 @@ vk_hardware_context::vk_hardware_context(
   vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT sg_control_features{};
   sg_control_features.subgroupSizeControl = VK_TRUE;
 
+  vk::PhysicalDeviceShaderFloatControls2FeaturesKHR float_controls2_features{};
+  float_controls2_features.shaderFloatControls2 = VK_TRUE;
+
   vk::StructureChain<vk::DeviceCreateInfo, vk::PhysicalDeviceFeatures2,
                      vk::PhysicalDeviceVulkan12Features,
                      vk::PhysicalDeviceVulkan11Features,
-                     vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT>
+                     vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT,
+                     vk::PhysicalDeviceShaderFloatControls2FeaturesKHR>
       dev_create_info_chain(dev_create_info, phys_dev_features,
                             phys_dev_12_features, phys_dev_11_features,
-                            sg_control_features);
+                            sg_control_features, float_controls2_features);
   if (!subgroup_size_control) {
     dev_create_info_chain
         .unlink<vk::PhysicalDeviceSubgroupSizeControlFeaturesEXT>();
+  }
+  if (!_float_controls2) {
+    dev_create_info_chain
+        .unlink<vk::PhysicalDeviceShaderFloatControls2FeaturesKHR>();
   }
   auto device_create_info = dev_create_info_chain.get<vk::DeviceCreateInfo>();
 
