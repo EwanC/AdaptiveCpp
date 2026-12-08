@@ -49,6 +49,7 @@ private:
   std::string MaxUniformBufferRange;
   std::string DeviceName;
   bool FloatControls2 = false;
+  std::string SignedZeroInfNanPreserveWidths;
 };
 
 } // namespace compiler

@@ -307,8 +307,14 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
 
   // Lets clspv honor the 'contract' fast-math flag of individual instructions
   // (FMA contraction) without allowing reassociation.
+  // Preserving signed zeros, Inf and NaN is only requested for the floating
+  // point widths the device supports it for.
   if (FloatControls2) {
     Args.push_back("-spv-khr-float-controls2");
+    if (!SignedZeroInfNanPreserveWidths.empty()) {
+      Args.push_back("-signed-zero-inf-nan-preserve=" +
+                     SignedZeroInfNanPreserveWidths);
+    }
   }
 
   if (!MaxPushConstantSize.empty()) {
@@ -371,6 +377,11 @@ bool LLVMToCLSPVTranslator::applyBuildOption(const std::string &Option,
 
   if (Option == "-device-name") {
     this->DeviceName = Value;
+    return true;
+  }
+
+  if (Option == "-signed-zero-inf-nan-preserve") {
+    this->SignedZeroInfNanPreserveWidths = Value;
     return true;
   }
 

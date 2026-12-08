@@ -109,6 +109,15 @@ public:
   // kernels may use SPV_KHR_float_controls2.
   bool supports_float_controls2() const { return _float_controls2; }
 
+  // Comma separated list of the floating point bit widths for which the device
+  // can preserve signed zeros, Inf and NaN
+  // (shaderSignedZeroInfNanPreserveFloat{16,32,64}), e.g. "16,32". Kernels
+  // using SPV_KHR_float_controls2 may only require preserving them for these
+  // widths.
+  std::string get_signed_zero_inf_nan_preserve_widths() const {
+    return _signed_zero_inf_nan_preserve_widths;
+  }
+
   bool are_extensions_enabled(uint16_t bits) const {
     return (bits & _enabled_extensions) == bits;
   }
@@ -127,6 +136,7 @@ private:
   uint32_t _max_subgroup_size{};
   bool _subgroup_size_selection = false;
   bool _float_controls2 = false;
+  std::string _signed_zero_inf_nan_preserve_widths;
   size_t _max_num_subgroups{};
   size_t _max_alloc_size{};
 

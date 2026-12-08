@@ -26,6 +26,24 @@ vk_hardware_context::vk_hardware_context(
       _physical_dev_features(features), _enabled_extensions(0) {
   _properties = phys_device.getProperties();
 
+  {
+    // Core in Vulkan 1.2, which is the minimum version we support.
+    auto props =
+        phys_device.getProperties2<vk::PhysicalDeviceProperties2,
+                                   vk::PhysicalDeviceVulkan12Properties>();
+    auto const &props_12 = props.get<vk::PhysicalDeviceVulkan12Properties>();
+    auto add_width = [this](bool supported, const char *width) {
+      if (supported) {
+        if (!_signed_zero_inf_nan_preserve_widths.empty())
+          _signed_zero_inf_nan_preserve_widths += ",";
+        _signed_zero_inf_nan_preserve_widths += width;
+      }
+    };
+    add_width(props_12.shaderSignedZeroInfNanPreserveFloat16, "16");
+    add_width(props_12.shaderSignedZeroInfNanPreserveFloat32, "32");
+    add_width(props_12.shaderSignedZeroInfNanPreserveFloat64, "64");
+  }
+
   const std::vector<vk::QueueFamilyProperties> queue_family_props =
       phys_device.getQueueFamilyProperties();
 

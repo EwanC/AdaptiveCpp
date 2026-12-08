@@ -884,6 +884,9 @@ result vk_queue::submit_sscp_kernel_from_code_object(
     raw_translator->setBuildOption("-device-name", _dev_ctx->get_device_name());
     if (_dev_ctx->supports_float_controls2()) {
       raw_translator->setBuildOption("-float-controls2", std::string{"1"});
+      raw_translator->setBuildOption(
+          "-signed-zero-inf-nan-preserve",
+          _dev_ctx->get_signed_zero_inf_nan_preserve_widths());
     }
 
     // Lower kernels to SPIR-V
