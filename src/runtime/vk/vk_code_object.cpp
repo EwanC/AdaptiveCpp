@@ -172,8 +172,11 @@ std::ostream &operator<<(std::ostream &stream, const spv_kernel_argument &arg) {
     stream << "storage buffer";
     break;
   }
-  if (arg._offset_for >= 0)
-    stream << ", offset of argument " << arg._offset_for;
+  if (arg._hidden_for >= 0)
+    stream << (arg._hidden_kind == spv_kernel_argument::hidden_kind::address
+                   ? ", address of argument "
+                   : ", offset of argument ")
+           << arg._hidden_for;
   return stream;
 }
 
@@ -441,11 +444,18 @@ void vk_kernel_pipeline::set_args(vk::CommandBuffer &cmd_buf,
   }
 
   auto arg_data = [&](const spv_kernel_argument &spv_arg) -> const void * {
-    if (spv_arg._offset_for >= 0) {
-      auto it = pointer_offsets.find(spv_arg._offset_for);
+    using hidden_kind = spv_kernel_argument::hidden_kind;
+    if (spv_arg._hidden_kind == hidden_kind::byte_offset) {
+      auto it = pointer_offsets.find(spv_arg._hidden_for);
       assert(it != pointer_offsets.end());
       assert(spv_arg._size == sizeof(uint64_t));
       return &it->second;
+    }
+    if (spv_arg._hidden_kind == hidden_kind::address) {
+      // The pointer value the application passed, which is a valid address
+      // to compare as host and device allocations don't overlap.
+      assert(spv_arg._size == sizeof(void *));
+      return kernel_args[spv_arg._hidden_for];
     }
     return kernel_args[spv_arg._pos];
   };
@@ -554,28 +564,36 @@ static spv_result_t parse_kernel_names(void *user_data,
 // Reads reflection data to create and initialize internal vk_kernel_object
 // instances
 
-// Prefix of the hidden byte offset arguments the compiler adds for logical
-// addressing, see LogicalPointerArgPass.hpp.
+// Prefixes of the hidden arguments the compiler adds for logical addressing,
+// see LogicalPointerArgPass.hpp.
 static constexpr std::string_view hidden_offset_arg_prefix = "__acpp_ptroff_";
+static constexpr std::string_view hidden_address_arg_prefix = "__acpp_ptraddr_";
 
 // For an argument reflection instruction with num_required operands before
-// its optional ArgumentInfo operand, returns the position of the pointer
-// argument that it is the hidden byte offset of, or -1.
-static int32_t get_hidden_offset_target(const spv_reflection_data &data,
-                                        const spv_parsed_instruction_t *inst,
-                                        unsigned num_required) {
+// its optional ArgumentInfo operand, identifies hidden arguments by name.
+static void set_hidden_arg_info(const spv_reflection_data &data,
+                                const spv_parsed_instruction_t *inst,
+                                unsigned num_required,
+                                spv_kernel_argument &arg) {
   // Operands are the result type and id, the extended instruction set and
   // instruction, followed by the instruction's own operands.
   if (inst->num_operands <= 4 + num_required)
-    return -1;
+    return;
   auto it = data._arg_names.find(inst->words[5 + num_required]);
   if (it == data._arg_names.end())
-    return -1;
+    return;
   std::string_view name = it->second;
-  if (name.substr(0, hidden_offset_arg_prefix.size()) !=
-      hidden_offset_arg_prefix)
-    return -1;
-  return std::stoi(std::string{name.substr(hidden_offset_arg_prefix.size())});
+  for (auto [prefix, kind] :
+       {std::make_pair(hidden_offset_arg_prefix,
+                       spv_kernel_argument::hidden_kind::byte_offset),
+        std::make_pair(hidden_address_arg_prefix,
+                       spv_kernel_argument::hidden_kind::address)}) {
+    if (name.substr(0, prefix.size()) == prefix) {
+      arg._hidden_kind = kind;
+      arg._hidden_for = std::stoi(std::string{name.substr(prefix.size())});
+      return;
+    }
+  }
 }
 
 static spv_result_t parse_reflection(void *user_data,
@@ -642,7 +660,7 @@ static spv_result_t parse_reflection(void *user_data,
 
         spv_arg_kind kind = get_spv_arg_kind(ext_inst);
         spv_kernel_argument arg = {ordinal, 0, 0, offset, size, kind};
-        arg._offset_for = get_hidden_offset_target(*parse_data, inst, 4);
+        set_hidden_arg_info(*parse_data, inst, 4, arg);
         parse_data->_code_obj->add_kernel_arg(kernel, std::move(arg));
         break;
       }
@@ -657,7 +675,7 @@ static spv_result_t parse_reflection(void *user_data,
         auto kind = get_spv_arg_kind(ext_inst);
         spv_kernel_argument arg = {ordinal, descriptor_set, binding,
                                    offset,  size,           kind};
-        arg._offset_for = get_hidden_offset_target(*parse_data, inst, 6);
+        set_hidden_arg_info(*parse_data, inst, 6, arg);
         parse_data->_code_obj->add_kernel_arg(kernel, std::move(arg));
         break;
       }

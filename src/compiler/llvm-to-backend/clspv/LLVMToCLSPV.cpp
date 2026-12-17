@@ -249,6 +249,21 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
   // Done here rather than with the other passes as the hidden arguments must
   // be added after dead argument elimination has set the kernel signature.
   if (LogicalAddressing) {
+    if (!DumpDirectory.empty()) {
+      static std::atomic<unsigned> PreDumpCounter{0};
+      llvm::sys::fs::create_directories(DumpDirectory);
+      std::error_code EC;
+      llvm::raw_fd_ostream OS{
+          common::filesystem::join_path(
+              DumpDirectory,
+              "pre_logical_" + std::to_string(PreDumpCounter++) + ".ll"),
+          EC};
+      if (!EC)
+        FlavoredModule.print(OS, nullptr);
+      HIPSYCL_DEBUG_INFO << "LLVMToCLSPV: Pre-logical-addressing IR dump to "
+                         << DumpDirectory << ": "
+                         << (EC ? EC.message() : std::string{"ok"}) << "\n";
+    }
     std::string Error;
     if (!lowerPointerArgsForLogicalAddressing(FlavoredModule, KernelNames,
                                               Error)) {

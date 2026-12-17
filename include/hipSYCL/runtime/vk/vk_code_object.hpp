@@ -136,9 +136,11 @@ struct spv_kernel_argument {
   uint32_t _offset;
   uint32_t _size;
   spv_arg_kind _kind;
-  // For a hidden byte offset argument, the position of the storage buffer
-  // pointer argument it is the offset of, otherwise -1.
-  int32_t _offset_for = -1;
+  // For a hidden argument the compiler added for logical addressing, the
+  // position of the storage buffer pointer argument it describes, else -1.
+  int32_t _hidden_for = -1;
+  enum class hidden_kind { none, byte_offset, address };
+  hidden_kind _hidden_kind = hidden_kind::none;
 
   bool is_push_constant() const;
   bool is_uniform() const;

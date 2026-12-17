@@ -23,6 +23,10 @@ namespace compiler {
 // The full name is the prefix followed by the index of the pointer argument.
 inline constexpr const char *LogicalPointerOffsetArgPrefix = "__acpp_ptroff_";
 
+// Prefix of the hidden kernel arguments holding the value of a pointer
+// argument, for pointers that are compared or converted to integers.
+inline constexpr const char *LogicalPointerAddressArgPrefix = "__acpp_ptraddr_";
+
 // Prepares kernels for clspv's logical addressing model, in which each global
 // pointer argument becomes a storage buffer binding that starts at the
 // beginning of its buffer. For each such argument a hidden i64 byte offset
