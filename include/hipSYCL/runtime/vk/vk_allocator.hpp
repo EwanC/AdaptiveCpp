@@ -13,6 +13,8 @@
 
 #include "../allocator.hpp"
 #include "hipSYCL/runtime/vk/vk_native_objects.hpp"
+#include <map>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vulkan/vulkan_raii.hpp>
@@ -55,13 +57,19 @@ enum class vk_alloc_type {
   UNIFORM = 2, // For passing uniform arguments to the kernel
 };
 
+// Kind of USM a USER allocation was made for
+enum class vk_usm_kind { device, host, shared };
+
 struct vk_alloc_info {
   vk_alloc_type _type;
-  std::optional<vk::DeviceAddress> _base_ptr; // For USER allocations only
+  // For USER allocations only. For device USM, the buffer device address, and
+  // for host or shared USM, the address the memory is mapped to on the host.
+  std::optional<vk::DeviceAddress> _base_ptr;
   size_t bytes;
   vk::raii::Buffer _buffer;
   vk::raii::DeviceMemory _dev_mem;
   vk::MemoryPropertyFlags _mem_flags;
+  vk_usm_kind _usm_kind = vk_usm_kind::device;
 };
 
 class vk_allocator : public backend_allocator,
@@ -98,6 +106,10 @@ public:
       const void *ptr,
       sycl::ext::acpp::vk_allocation_native_handle &out) const override;
 
+  // A small buffer to bind for pointer kernel arguments that aren't Vulkan
+  // allocations, such as null pointers, with logical addressing.
+  sycl::ext::acpp::vk_allocation_native_handle get_placeholder_allocation();
+
   vk_alloc_info *staging_allocate(size_t size_bytes);
 
   // Creates a single buffer backed by allocated device memory, and created with
@@ -117,12 +129,26 @@ private:
   find_memory_type(vk::MemoryPropertyFlags properties,
                    uint32_t type_filter = UINT32_MAX) const;
 
+  // Allocation containing ptr, or nullptr. Caller must hold _mutex.
+  const vk_alloc_info *find_containing_alloc(vk::DeviceAddress ptr) const;
+
+  // Host or shared USM, memory mapped on the host and accessible to kernels
+  // with logical addressing.
+  void *allocate_host_visible(size_t size_bytes, vk_usm_kind kind);
+
+  // Registers a USER allocation, rejecting it if its address range overlaps
+  // an existing one. Caller must hold _mutex.
+  void insert_user_alloc(vk::DeviceAddress ptr, vk_alloc_info &&info);
+
   rt::device_id _dev;
   vk_hardware_context *_hw_ctx; // non owning
   mutable std::mutex _mutex;
 
   vk::PhysicalDeviceMemoryProperties _mem_properties;
-  std::unordered_map<vk::DeviceAddress, vk_alloc_info> _allocs;
+  // Ordered by base address, so the allocation containing a pointer can be
+  // found. Device addresses and host mapped addresses share this map.
+  std::map<vk::DeviceAddress, vk_alloc_info> _allocs;
+  std::unique_ptr<vk_alloc_info> _placeholder;
 };
 
 } // namespace rt

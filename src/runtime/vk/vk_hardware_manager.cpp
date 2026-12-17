@@ -14,8 +14,10 @@
 #include "hipSYCL/runtime/error.hpp"
 #include "hipSYCL/runtime/vk/vk_allocator.hpp"
 #include <algorithm>
+#include <cstdlib>
 #include <limits>
 #include <sstream>
+#include <string_view>
 
 namespace hipsycl {
 namespace rt {
@@ -71,6 +73,10 @@ vk_hardware_context::vk_hardware_context(
        vk_device_features::uniformAndStorageBuffer8BitAccess)
           ? VK_TRUE
           : VK_FALSE;
+  phys_dev_12_features.storageBuffer8BitAccess =
+      (_physical_dev_features & vk_device_features::storageBuffer8BitAccess)
+          ? VK_TRUE
+          : VK_FALSE;
 
   vk::PhysicalDeviceVulkan11Features phys_dev_11_features{};
   phys_dev_11_features.variablePointers =
@@ -89,6 +95,10 @@ vk_hardware_context::vk_hardware_context(
   phys_dev_11_features.uniformAndStorageBuffer16BitAccess =
       (_physical_dev_features &
        vk_device_features::uniformAndStorageBuffer16BitAccess)
+          ? VK_TRUE
+          : VK_FALSE;
+  phys_dev_11_features.storageBuffer16BitAccess =
+      (_physical_dev_features & vk_device_features::storageBuffer16BitAccess)
           ? VK_TRUE
           : VK_FALSE;
 
@@ -331,6 +341,14 @@ std::string vk_hardware_context::get_vendor_name() const {
 
 std::string vk_hardware_context::get_device_arch() const { return "spirv"; }
 
+bool vk_hardware_context::use_logical_addressing() {
+  static const bool enabled = [] {
+    const char *env = std::getenv("ACPP_VK_LOGICAL_ADDRESSING");
+    return env && std::string_view{env} == "1";
+  }();
+  return enabled;
+}
+
 bool vk_hardware_context::has(device_support_aspect aspect) const {
   switch (aspect) {
   case device_support_aspect::emulated_local_memory:
@@ -359,11 +377,11 @@ bool vk_hardware_context::has(device_support_aspect aspect) const {
   case device_support_aspect::usm_device_allocations:
     return true;
   case device_support_aspect::usm_host_allocations:
-    return false;
+    return use_logical_addressing();
   case device_support_aspect::usm_atomic_host_allocations:
     return false;
   case device_support_aspect::usm_shared_allocations:
-    return false;
+    return use_logical_addressing();
   case device_support_aspect::usm_atomic_shared_allocations:
     return false;
   case device_support_aspect::usm_system_allocations:
@@ -794,6 +812,9 @@ vk_hardware_manager::vk_hardware_manager()
     if (features_12.uniformAndStorageBuffer8BitAccess) {
       backend_features |= vk_device_features::uniformAndStorageBuffer8BitAccess;
     }
+    if (features_12.storageBuffer8BitAccess) {
+      backend_features |= vk_device_features::storageBuffer8BitAccess;
+    }
 
     vk::PhysicalDeviceFeatures const &features =
         supported_features.get<vk::PhysicalDeviceFeatures2>().features;
@@ -824,6 +845,9 @@ vk_hardware_manager::vk_hardware_manager()
     if (features_11.uniformAndStorageBuffer16BitAccess) {
       backend_features |=
           vk_device_features::uniformAndStorageBuffer16BitAccess;
+    }
+    if (features_11.storageBuffer16BitAccess) {
+      backend_features |= vk_device_features::storageBuffer16BitAccess;
     }
 
     auto device_name = phys_dev.getProperties().deviceName;

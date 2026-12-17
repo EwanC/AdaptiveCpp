@@ -19,12 +19,14 @@
 #include "hipSYCL/compiler/llvm-to-backend/clspv/ConstantAddrSpacePass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/FoldChainedGEPsPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/LegalizeIntWidthsPass.hpp"
+#include "hipSYCL/compiler/llvm-to-backend/clspv/LogicalPointerArgPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/MemsetLoweringPass.hpp"
 #include "hipSYCL/compiler/llvm-to-backend/clspv/RemoveUnusedIntrinsicsPass.hpp"
 #include "hipSYCL/compiler/sscp/IRConstantReplacer.hpp"
 #include "hipSYCL/compiler/utils/LLVMUtils.hpp"
 #include "hipSYCL/glue/llvm-sscp/jit-reflection/queries.hpp"
 #include <cassert>
+#include <atomic>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
 #include <llvm/IR/Attributes.h>
@@ -244,6 +246,17 @@ bool LLVMToCLSPVTranslator::toBackendFlavor(llvm::Module &M, PassHandler &PH) {
 
 bool LLVMToCLSPVTranslator::translateToBackendFormat(
     llvm::Module &FlavoredModule, std::string &out) {
+  // Done here rather than with the other passes as the hidden arguments must
+  // be added after dead argument elimination has set the kernel signature.
+  if (LogicalAddressing) {
+    std::string Error;
+    if (!lowerPointerArgsForLogicalAddressing(FlavoredModule, KernelNames,
+                                              Error)) {
+      this->registerError("LLVMToCLSPV: " + Error);
+      return false;
+    }
+  }
+
   bool Create = true;
   auto consumeError = [&](std::error_code EC) {
     if (EC) {
@@ -290,11 +303,12 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
   std::string CLSPV = ACPP_CLSPV_PATH;
 
   llvm::SmallVector<std::string> Args{"-x=ir",
-                                      "--physical-storage-buffers",
                                       "-spv-version=1.5",
                                       "--arch=spir64",
                                       "-long-vector",
                                       "-o=" + OutputFileName};
+  if (!LogicalAddressing)
+    Args.push_back("--physical-storage-buffers");
 
   // Workaround for the Qualcomm Adreno driver on Android that struggles to
   // consume SPIR-V where the physical pointer arguments are passed in a push
@@ -326,6 +340,17 @@ bool LLVMToCLSPVTranslator::translateToBackendFormat(
   HIPSYCL_DEBUG_INFO << "LLVMToCLSPV: Invoking " << ArgString << "\n";
 
   int R = executeAndWait(CLSPV, Invocation);
+
+  if (!DumpDirectory.empty()) {
+    static std::atomic<unsigned> DumpCounter{0};
+    std::string Base = common::filesystem::join_path(
+        DumpDirectory, "clspv_" + std::to_string(DumpCounter++));
+    llvm::sys::fs::copy_file(InputFileName, Base + ".bc");
+    if (R == 0)
+      llvm::sys::fs::copy_file(OutputFileName, Base + ".spv");
+    HIPSYCL_DEBUG_INFO << "LLVMToCLSPV: Dumped clspv input/output to " << Base
+                       << ".{bc,spv}\n";
+  }
 
   if (R != 0) {
     this->registerError("LLVMToCLSPV: clspv invocation failed with exit code " +
@@ -365,6 +390,16 @@ bool LLVMToCLSPVTranslator::applyBuildOption(const std::string &Option,
 
   if (Option == "-device-name") {
     this->DeviceName = Value;
+    return true;
+  }
+
+  if (Option == "vk-logical-addressing") {
+    this->LogicalAddressing = Value == "1";
+    return true;
+  }
+
+  if (Option == "vk-dump-directory") {
+    this->DumpDirectory = Value;
     return true;
   }
 

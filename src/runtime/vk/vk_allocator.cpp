@@ -15,6 +15,7 @@
 #include "hipSYCL/runtime/vk/vk_allocator.hpp"
 #include "hipSYCL/runtime/vk/vk_hardware_manager.hpp"
 #include <cstddef>
+#include <iterator>
 
 namespace hipsycl {
 namespace rt {
@@ -122,10 +123,13 @@ vk_allocator::create_uniform_buffers(std::vector<vk::DeviceSize> sizes) {
 
 std::tuple<vk::raii::Buffer, vk::raii::DeviceMemory, vk::MemoryPropertyFlags>
 vk_allocator::create_device_address_buffer(vk::DeviceSize size) {
-  constexpr vk::BufferUsageFlags usage_flags =
-      vk::BufferUsageFlagBits::eTransferSrc |
-      vk::BufferUsageFlagBits::eTransferDst |
-      vk::BufferUsageFlagBits::eShaderDeviceAddress;
+  vk::BufferUsageFlags usage_flags = vk::BufferUsageFlagBits::eTransferSrc |
+                                     vk::BufferUsageFlagBits::eTransferDst |
+                                     vk::BufferUsageFlagBits::eShaderDeviceAddress;
+  // With logical addressing kernels access allocations through storage buffer
+  // bindings rather than their device address.
+  if (vk_hardware_context::use_logical_addressing())
+    usage_flags |= vk::BufferUsageFlagBits::eStorageBuffer;
 
   vk::BufferCreateInfo buffer_info{
       {}, size, usage_flags, vk::SharingMode::eExclusive};
@@ -160,26 +164,42 @@ vk_allocator::create_device_address_buffer(vk::DeviceSize size) {
 
 vk_alloc_info *vk_allocator::find_user_alloc(vk::DeviceAddress ptr) {
   std::lock_guard<std::mutex> lock{_mutex};
-  // Try to find quickly from base used as key to map
-  if (_allocs.count(ptr)) {
-    vk_alloc_info &alloc_info = _allocs.find(ptr)->second;
-    assert(alloc_info._type == vk_alloc_type::USER);
+  return const_cast<vk_alloc_info *>(find_containing_alloc(ptr));
+}
+
+const vk_alloc_info *
+vk_allocator::find_containing_alloc(vk::DeviceAddress ptr) const {
+  // The allocation with the greatest base address not above ptr
+  auto it = _allocs.upper_bound(ptr);
+  if (it == _allocs.begin())
+    return nullptr;
+  --it;
+  const vk_alloc_info &alloc_info = it->second;
+  assert(alloc_info._type == vk_alloc_type::USER);
+  assert(alloc_info._base_ptr.has_value());
+  if (ptr < it->first + alloc_info.bytes)
     return &alloc_info;
-  }
-
-  // Try to find ptr anywhere in range of allocate addresses
-  for (auto &alloc : _allocs) {
-    vk_alloc_info &alloc_info = alloc.second;
-    assert(alloc_info._type == vk_alloc_type::USER);
-    assert(alloc_info._base_ptr.has_value());
-    vk::DeviceAddress base = alloc_info._base_ptr.value();
-    vk::DeviceAddress end = base + alloc_info.bytes;
-    if (ptr > base && ptr < end) {
-      return &alloc_info;
-    }
-  }
-
   return nullptr;
+}
+
+void vk_allocator::insert_user_alloc(vk::DeviceAddress ptr,
+                                     vk_alloc_info &&info) {
+  // Device addresses and host mapped addresses share one map, which only
+  // works while their ranges don't overlap.
+  const vk::DeviceAddress end = ptr + info.bytes;
+  auto next = _allocs.lower_bound(ptr);
+  bool overlaps = next != _allocs.end() && next->first < end;
+  if (next != _allocs.begin()) {
+    auto prev = std::prev(next);
+    overlaps |= prev->first + prev->second.bytes > ptr;
+  }
+  if (overlaps) {
+    throw sycl::exception{
+        sycl::make_error_code(sycl::errc::memory_allocation),
+        "vk_allocator: allocation address range overlaps an existing "
+        "allocation"};
+  }
+  _allocs.insert({ptr, std::move(info)});
 }
 
 bool vk_allocator::get_native_allocation(
@@ -187,21 +207,28 @@ bool vk_allocator::get_native_allocation(
   std::lock_guard<std::mutex> lock{_mutex};
 
   const auto dev_ptr = reinterpret_cast<vk::DeviceAddress>(ptr);
-  for (const auto &alloc : _allocs) {
-    const vk_alloc_info &alloc_info = alloc.second;
-    assert(alloc_info._type == vk_alloc_type::USER);
-    assert(alloc_info._base_ptr.has_value());
-    const vk::DeviceAddress base = alloc_info._base_ptr.value();
-    const vk::DeviceAddress end = base + alloc_info.bytes;
-    if (dev_ptr >= base && dev_ptr < end) {
-      out.buffer = *alloc_info._buffer;
-      out.offset = dev_ptr - base;
-      out.size = end - dev_ptr;
-      return true;
-    }
-  }
+  const vk_alloc_info *alloc_info = find_containing_alloc(dev_ptr);
+  if (!alloc_info)
+    return false;
 
-  return false;
+  const vk::DeviceAddress base = alloc_info->_base_ptr.value();
+  out.buffer = *alloc_info->_buffer;
+  out.offset = dev_ptr - base;
+  out.size = base + alloc_info->bytes - dev_ptr;
+  return true;
+}
+
+sycl::ext::acpp::vk_allocation_native_handle
+vk_allocator::get_placeholder_allocation() {
+  std::lock_guard<std::mutex> lock{_mutex};
+  constexpr vk::DeviceSize size = 256;
+  if (!_placeholder) {
+    auto [buffer, device_mem, mem_flags] = create_device_address_buffer(size);
+    _placeholder.reset(new vk_alloc_info{
+        vk_alloc_type::USER, std::nullopt, size, std::move(buffer),
+        std::move(device_mem), mem_flags});
+  }
+  return {*_placeholder->_buffer, 0, size};
 }
 
 vk_alloc_info *vk_allocator::staging_allocate(size_t size_bytes) {
@@ -266,7 +293,7 @@ void *vk_allocator::raw_allocate(size_t, size_t size_bytes,
   vk_alloc_info alloc_info{
       vk_alloc_type::USER,   ptr,      size_bytes, std::move(buffer),
       std::move(device_mem), mem_flags};
-  _allocs.insert({ptr, std::move(alloc_info)});
+  insert_user_alloc(ptr, std::move(alloc_info));
 
   HIPSYCL_DEBUG_INFO << "vk_allocator: user allocated " << size_bytes
                      << " bytes at 0x" << std::hex << ptr << std::dec
@@ -274,14 +301,71 @@ void *vk_allocator::raw_allocate(size_t, size_t size_bytes,
   return reinterpret_cast<void *>(ptr);
 }
 
-void *vk_allocator::raw_allocate_optimized_host(size_t, size_t,
+void *vk_allocator::allocate_host_visible(size_t size_bytes,
+                                          vk_usm_kind kind) {
+  const char *kind_name = kind == vk_usm_kind::host ? "host" : "shared";
+  if (!vk_hardware_context::use_logical_addressing()) {
+    // A mapped host pointer can't be used in a kernel with physical
+    // addressing, as it isn't a device address.
+    throw sycl::exception{
+        sycl::make_error_code(sycl::errc::feature_not_supported),
+        std::string{"Vulkan device does not support "} + kind_name +
+            " USM, set ACPP_VK_LOGICAL_ADDRESSING=1 for experimental support"};
+  }
+
+  std::lock_guard<std::mutex> lock{_mutex};
+
+  constexpr vk::BufferUsageFlags usage_flags =
+      vk::BufferUsageFlagBits::eTransferSrc |
+      vk::BufferUsageFlagBits::eTransferDst |
+      vk::BufferUsageFlagBits::eStorageBuffer;
+  const auto &device = _hw_ctx->get_device();
+  vk::BufferCreateInfo buffer_info{
+      {}, size_bytes, usage_flags, vk::SharingMode::eExclusive};
+  vk::raii::Buffer buffer(device, buffer_info);
+
+  // The host reads and writes this memory directly, so prefer cached system
+  // memory over host visible device memory, which is uncached for the host.
+  constexpr vk::MemoryPropertyFlags required_mem_prop_flags =
+      vk::MemoryPropertyFlagBits::eHostVisible |
+      vk::MemoryPropertyFlagBits::eHostCoherent;
+  constexpr vk::MemoryPropertyFlags preferred_mem_prop_flags =
+      required_mem_prop_flags | vk::MemoryPropertyFlagBits::eHostCached;
+
+  vk::MemoryRequirements mem_reqs = buffer.getMemoryRequirements();
+  auto [mem_type_index, mem_flags] =
+      find_memory_type(preferred_mem_prop_flags, mem_reqs.memoryTypeBits);
+  if (mem_type_index == UINT32_MAX) {
+    std::tie(mem_type_index, mem_flags) =
+        find_memory_type(required_mem_prop_flags, mem_reqs.memoryTypeBits);
+    if (mem_type_index == UINT32_MAX) {
+      throw sycl::exception{
+          sycl::make_error_code(sycl::errc::memory_allocation),
+          "Could not find host visible memory type"};
+    }
+  }
+
+  vk::MemoryAllocateInfo alloc_info{mem_reqs.size, mem_type_index};
+  vk::raii::DeviceMemory buffer_mem(device, alloc_info);
+  buffer.bindMemory(buffer_mem, 0);
+  // Stays mapped for the lifetime of the allocation, freeing the memory
+  // unmaps it.
+  void *mapped = buffer_mem.mapMemory(0, VK_WHOLE_SIZE);
+
+  auto ptr = reinterpret_cast<vk::DeviceAddress>(mapped);
+  vk_alloc_info info{vk_alloc_type::USER,   ptr,       size_bytes,
+                     std::move(buffer),     std::move(buffer_mem),
+                     mem_flags,             kind};
+  insert_user_alloc(ptr, std::move(info));
+
+  HIPSYCL_DEBUG_INFO << "vk_allocator: " << kind_name << " allocated "
+                     << size_bytes << " bytes at " << mapped << std::endl;
+  return mapped;
+}
+
+void *vk_allocator::raw_allocate_optimized_host(size_t, size_t size_bytes,
                                                 const allocation_hints &) {
-  // Don't support host USM as virtual pointer from vkMapMemory can't be used
-  // inside a kernel as a physical addressing ptr
-  throw sycl::exception{
-      sycl::make_error_code(sycl::errc::feature_not_supported),
-      "Vulkan device does not support host USM"};
-  return nullptr;
+  return allocate_host_visible(size_bytes, vk_usm_kind::host);
 }
 
 void vk_allocator::raw_free(void *mem) {
@@ -295,13 +379,11 @@ void vk_allocator::raw_free(void *mem) {
   _allocs.erase(dev_ptr);
 }
 
-void *vk_allocator::raw_allocate_usm(size_t, const allocation_hints &) {
-  // Don't support shared USM as virtual pointer from vkMapMemory can't be used
-  // inside a kernel as a physical addressing ptr
-  throw sycl::exception{
-      sycl::make_error_code(sycl::errc::feature_not_supported),
-      "Vulkan device does not support shared USM"};
-  return nullptr;
+void *vk_allocator::raw_allocate_usm(size_t size_bytes,
+                                     const allocation_hints &) {
+  // Shared USM is host visible memory that the device accesses in place,
+  // there is no migration between host and device memory.
+  return allocate_host_visible(size_bytes, vk_usm_kind::shared);
 }
 
 bool vk_allocator::is_usm_accessible_from(backend_descriptor) const {
@@ -319,22 +401,11 @@ result vk_allocator::query_pointer(const void *ptr, pointer_info &out) const {
   out.native_offset = 0;
 
   auto dev_ptr = reinterpret_cast<vk::DeviceAddress>(ptr);
-  if (_allocs.count(dev_ptr)) {
+  if (const vk_alloc_info *alloc_info = find_containing_alloc(dev_ptr)) {
     out.dev = _dev;
+    out.is_optimized_host = alloc_info->_usm_kind == vk_usm_kind::host;
+    out.is_usm = alloc_info->_usm_kind == vk_usm_kind::shared;
     return make_success();
-  }
-
-  // Slower path if pointer is at an offset
-  for (const auto &alloc : _allocs) {
-    const vk_alloc_info &alloc_info = alloc.second;
-    assert(alloc_info._type == vk_alloc_type::USER);
-    assert(alloc_info._base_ptr.has_value());
-    vk::DeviceAddress base = alloc_info._base_ptr.value();
-    vk::DeviceAddress end = base + alloc_info.bytes;
-    if (dev_ptr >= base && dev_ptr < end) {
-      out.dev = _dev;
-      return make_success();
-    }
   }
 
   return make_error(

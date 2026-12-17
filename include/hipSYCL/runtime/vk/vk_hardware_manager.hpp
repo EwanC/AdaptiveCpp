@@ -37,7 +37,9 @@ enum feature_bits {
   groupNonUniformVote = 1 << 10,
   shaderFloat64 = 1 << 11,
   uniformAndStorageBuffer16BitAccess = 1 << 12,
-  uniformAndStorageBuffer8BitAccess = 1 << 13
+  uniformAndStorageBuffer8BitAccess = 1 << 13,
+  storageBuffer16BitAccess = 1 << 14,
+  storageBuffer8BitAccess = 1 << 15
 };
 }; // namespace vk_device_features
 
@@ -111,6 +113,17 @@ public:
 
   bool are_extensions_enabled(uint16_t bits) const {
     return (bits & _enabled_extensions) == bits;
+  }
+
+  // Kernels address memory through storage buffer bindings, rather than
+  // physical device addresses, which allows host and shared USM.
+  // Opt-in with ACPP_VK_LOGICAL_ADDRESSING=1 while experimental.
+  static bool use_logical_addressing();
+  uint32_t get_max_storage_buffer_range() const {
+    return _limits.maxStorageBufferRange;
+  }
+  uint32_t get_max_per_stage_storage_buffers() const {
+    return _limits.maxPerStageDescriptorStorageBuffers;
   }
 
 private:

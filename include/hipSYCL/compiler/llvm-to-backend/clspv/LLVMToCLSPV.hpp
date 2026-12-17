@@ -48,6 +48,8 @@ private:
   std::string MaxPushConstantSize;
   std::string MaxUniformBufferRange;
   std::string DeviceName;
+  bool LogicalAddressing = false;
+  std::string DumpDirectory;
 };
 
 } // namespace compiler

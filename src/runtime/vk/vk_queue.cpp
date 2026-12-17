@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <memory>
@@ -453,6 +454,17 @@ vk::CommandBuffer vk_queue::begin_command_buffer() {
 }
 
 void vk_queue::end_command_buffer(vk::CommandBuffer &cmd_buf) {
+  if (vk_hardware_context::use_logical_addressing()) {
+    // Host and shared USM is read by the host once the work completes, which
+    // requires device writes to be made visible to the host domain.
+    vk::MemoryBarrier host_barrier{vk::AccessFlagBits::eShaderWrite |
+                                       vk::AccessFlagBits::eTransferWrite,
+                                   vk::AccessFlagBits::eHostRead};
+    cmd_buf.pipelineBarrier(vk::PipelineStageFlagBits::eComputeShader |
+                                vk::PipelineStageFlagBits::eTransfer,
+                            vk::PipelineStageFlagBits::eHost, {}, host_barrier,
+                            {}, {});
+  }
   if (_profiling && _profiling->finish_time) {
     // When profiling, end the command buffer with commands to reset and
     // write a query pool timestamp. This gives the device side timestamp
@@ -861,6 +873,13 @@ result vk_queue::submit_sscp_kernel_from_code_object(
       kernel_base_config_parameter::compilation_flow, compilation_flow::sscp);
   _config.append_base_configuration(kernel_base_config_parameter::hcf_object_id,
                                     hcf_object);
+  const bool logical_addressing = vk_hardware_context::use_logical_addressing();
+  if (logical_addressing) {
+    // Kernels compiled for logical addressing have a different argument ABI,
+    // so must not share cache entries with physical addressing kernels.
+    _config.append_base_configuration(kernel_base_config_parameter::target_arch,
+                                      std::string{"vk-logical-addressing"});
+  }
 
   for (const auto &flag : kernel_info->get_compilation_flags())
     _config.set_build_flag(flag);
@@ -896,6 +915,11 @@ result vk_queue::submit_sscp_kernel_from_code_object(
         "-max-ubo-size",
         std::to_string(_dev_ctx->get_max_uniform_buffer_range()));
     raw_translator->setBuildOption("-device-name", _dev_ctx->get_device_name());
+    if (logical_addressing)
+      raw_translator->setBuildOption("vk-logical-addressing", std::string{"1"});
+    if (const char *dump_dir = std::getenv("ACPP_VK_CLSPV_DUMP_DIRECTORY"))
+      raw_translator->setBuildOption("vk-dump-directory",
+                                     std::string{dump_dir});
 
     // Lower kernels to SPIR-V
     bool enable_dead_arg_elimination = kernel_names.size() == 1;

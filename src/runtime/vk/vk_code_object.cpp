@@ -84,14 +84,22 @@ void vk_kernel_object::create_descriptor_pool() {
     }
   }
 
-  // If there are no uniform buffer arguments then all arguments can be passed
+  // If there are no buffer arguments then all arguments can be passed
   // in push constants and we don't need descriptor pool or sets.
   const unsigned num_uniform_args = _uniform_args.size();
-  if (num_uniform_args == 0) {
+  _num_storage_args = static_cast<unsigned>(
+      std::count_if(_args.begin(), _args.end(),
+                    [](const auto &arg) { return arg.is_storage_buffer(); }));
+  if (num_uniform_args == 0 && _num_storage_args == 0) {
     return;
   }
-  std::vector<vk::DescriptorPoolSize> pool_sizes = {vk::DescriptorPoolSize(
-      vk::DescriptorType::eUniformBuffer, num_uniform_args * MAX_INSTANCES)};
+  std::vector<vk::DescriptorPoolSize> pool_sizes;
+  if (num_uniform_args != 0)
+    pool_sizes.emplace_back(vk::DescriptorType::eUniformBuffer,
+                            num_uniform_args * MAX_INSTANCES);
+  if (_num_storage_args != 0)
+    pool_sizes.emplace_back(vk::DescriptorType::eStorageBuffer,
+                            _num_storage_args * MAX_INSTANCES);
 
   vk::DescriptorPoolCreateInfo pool_info{};
   pool_info.flags = vk::DescriptorPoolCreateFlagBits::eFreeDescriptorSet;
@@ -111,6 +119,13 @@ void vk_kernel_object::create_descriptor_layout() {
         vk::ShaderStageFlagBits::eCompute, nullptr);
 
     layout_bindings.push_back(binding);
+  }
+  for (const auto &arg : _args) {
+    if (arg.is_storage_buffer()) {
+      layout_bindings.emplace_back(arg._binding,
+                                   vk::DescriptorType::eStorageBuffer, 1,
+                                   vk::ShaderStageFlagBits::eCompute, nullptr);
+    }
   }
 
   auto &device = _exe_obj->get_device();
@@ -153,7 +168,12 @@ std::ostream &operator<<(std::ostream &stream, const spv_kernel_argument &arg) {
   case spv_arg_kind::local:
     stream << "local";
     break;
+  case spv_arg_kind::storage_buffer:
+    stream << "storage buffer";
+    break;
   }
+  if (arg._offset_for >= 0)
+    stream << ", offset of argument " << arg._offset_for;
   return stream;
 }
 
@@ -240,9 +260,9 @@ bool vk_kernel_uniform_descriptors::is_available(bool stall) {
     return true; // No prior in-flight kernel using this descriptor set
   }
 
-  // Kernel may not have any uniform buffer descriptors, in which case this
+  // Kernel may not have any buffer descriptors, in which case this
   // object is always available to be reused
-  if (_dev_mem == nullptr) {
+  if (_desc_set == nullptr) {
     return true;
   }
 
@@ -376,12 +396,67 @@ void vk_kernel_pipeline::set_args(vk::CommandBuffer &cmd_buf,
                                   vk_kernel_uniform_descriptors &kernel_desc,
                                   glue::jit::cxx_argument_mapper &arg_mapper) {
   void **kernel_args = arg_mapper.get_mapped_args();
+  auto *hw_ctx = _kern_obj->get_exe_obj()->get_hw_ctx();
+  auto &device = _kern_obj->get_exe_obj()->get_device();
+
+  // Bind the allocations of pointer arguments as storage buffers, and record
+  // the byte offset of each pointer for its hidden offset argument.
+  std::unordered_map<uint32_t, uint64_t> pointer_offsets;
+  if (_kern_obj->has_storage_buffer_args()) {
+    vk_allocator *allocator = hw_ctx->get_allocator();
+    const auto &args = _kern_obj->get_spv_args();
+    std::vector<vk::DescriptorBufferInfo> buffer_infos;
+    buffer_infos.reserve(args.size());
+    std::vector<vk::WriteDescriptorSet> descriptor_writes;
+    for (const auto &spv_arg : args) {
+      if (!spv_arg.is_storage_buffer())
+        continue;
+      void *ptr = nullptr;
+      std::memcpy(&ptr, kernel_args[spv_arg._pos], sizeof(ptr));
+
+      sycl::ext::acpp::vk_allocation_native_handle alloc{};
+      if (!ptr || !allocator->get_native_allocation(ptr, alloc)) {
+        if (ptr) {
+          HIPSYCL_DEBUG_WARNING
+              << "vk_kernel_pipeline: kernel pointer argument " << ptr
+              << " is not a Vulkan allocation, kernel must not access it"
+              << std::endl;
+        }
+        alloc = allocator->get_placeholder_allocation();
+      }
+      if (alloc.offset + alloc.size > hw_ctx->get_max_storage_buffer_range()) {
+        print_error(__acpp_here(),
+                    error_info{"vk_kernel_pipeline: allocation exceeds "
+                               "maxStorageBufferRange of the device"});
+      }
+
+      pointer_offsets[spv_arg._pos] = alloc.offset;
+      buffer_infos.emplace_back(alloc.buffer, 0, VK_WHOLE_SIZE);
+      descriptor_writes.emplace_back(kernel_desc.get_descriptor_set(),
+                                     spv_arg._binding, 0, 1,
+                                     vk::DescriptorType::eStorageBuffer,
+                                     nullptr, &buffer_infos.back(), nullptr);
+    }
+    device.updateDescriptorSets(descriptor_writes, {});
+  }
+
+  auto arg_data = [&](const spv_kernel_argument &spv_arg) -> const void * {
+    if (spv_arg._offset_for >= 0) {
+      auto it = pointer_offsets.find(spv_arg._offset_for);
+      assert(it != pointer_offsets.end());
+      assert(spv_arg._size == sizeof(uint64_t));
+      return &it->second;
+    }
+    return kernel_args[spv_arg._pos];
+  };
 
   size_t push_constant_bytes = _kern_obj->get_push_constants_size();
   std::vector<uint8_t> push_constants(push_constant_bytes, 0);
 
   for (const auto &spv_arg : _kern_obj->get_spv_args()) {
-    void *kernel_arg = kernel_args[spv_arg._pos];
+    if (spv_arg.is_storage_buffer())
+      continue;
+    const void *kernel_arg = arg_data(spv_arg);
     if (spv_arg.is_push_constant()) {
       void *dest = push_constants.data() + spv_arg._offset;
       std::memcpy(dest, kernel_arg, spv_arg._size);
@@ -405,7 +480,6 @@ void vk_kernel_pipeline::set_args(vk::CommandBuffer &cmd_buf,
         kernel_desc.get_descriptor_set(), arg.binding, 0,
         vk::DescriptorType::eUniformBuffer, {}, buffer_info);
     descriptor_writes.push_back(write_desc_set);
-    auto &device = _kern_obj->get_exe_obj()->get_device();
     device.updateDescriptorSets(descriptor_writes, {});
   }
 
@@ -479,6 +553,31 @@ static spv_result_t parse_kernel_names(void *user_data,
 
 // Reads reflection data to create and initialize internal vk_kernel_object
 // instances
+
+// Prefix of the hidden byte offset arguments the compiler adds for logical
+// addressing, see LogicalPointerArgPass.hpp.
+static constexpr std::string_view hidden_offset_arg_prefix = "__acpp_ptroff_";
+
+// For an argument reflection instruction with num_required operands before
+// its optional ArgumentInfo operand, returns the position of the pointer
+// argument that it is the hidden byte offset of, or -1.
+static int32_t get_hidden_offset_target(const spv_reflection_data &data,
+                                        const spv_parsed_instruction_t *inst,
+                                        unsigned num_required) {
+  // Operands are the result type and id, the extended instruction set and
+  // instruction, followed by the instruction's own operands.
+  if (inst->num_operands <= 4 + num_required)
+    return -1;
+  auto it = data._arg_names.find(inst->words[5 + num_required]);
+  if (it == data._arg_names.end())
+    return -1;
+  std::string_view name = it->second;
+  if (name.substr(0, hidden_offset_arg_prefix.size()) !=
+      hidden_offset_arg_prefix)
+    return -1;
+  return std::stoi(std::string{name.substr(hidden_offset_arg_prefix.size())});
+}
+
 static spv_result_t parse_reflection(void *user_data,
                                      const spv_parsed_instruction_t *inst) {
   auto *parse_data = reinterpret_cast<spv_reflection_data *>(user_data);
@@ -516,6 +615,8 @@ static spv_result_t parse_reflection(void *user_data,
         break;
       }
       case NonSemanticClspvReflectionArgumentInfo:
+        parse_data->_arg_names[inst->result_id] =
+            parse_data->_strings[inst->words[5]];
         break;
       case NonSemanticClspvReflectionPropertyRequiredWorkgroupSize: {
         auto kernel = parse_data->_strings[inst->words[5]];
@@ -541,6 +642,7 @@ static spv_result_t parse_reflection(void *user_data,
 
         spv_arg_kind kind = get_spv_arg_kind(ext_inst);
         spv_kernel_argument arg = {ordinal, 0, 0, offset, size, kind};
+        arg._offset_for = get_hidden_offset_target(*parse_data, inst, 4);
         parse_data->_code_obj->add_kernel_arg(kernel, std::move(arg));
         break;
       }
@@ -555,6 +657,23 @@ static spv_result_t parse_reflection(void *user_data,
         auto kind = get_spv_arg_kind(ext_inst);
         spv_kernel_argument arg = {ordinal, descriptor_set, binding,
                                    offset,  size,           kind};
+        arg._offset_for = get_hidden_offset_target(*parse_data, inst, 6);
+        parse_data->_code_obj->add_kernel_arg(kernel, std::move(arg));
+        break;
+      }
+      case NonSemanticClspvReflectionArgumentStorageBuffer: {
+        auto kernel = parse_data->_strings[inst->words[5]];
+        auto ordinal = parse_data->_constants[inst->words[6]];
+        auto descriptor_set = parse_data->_constants[inst->words[7]];
+        auto binding = parse_data->_constants[inst->words[8]];
+        if (descriptor_set != 0) {
+          print_error(__acpp_here(),
+                      error_info{"vk: storage buffer argument in unexpected "
+                                 "descriptor set"});
+          return SPV_ERROR_INVALID_DATA;
+        }
+        spv_kernel_argument arg = {ordinal, descriptor_set, binding,
+                                   0,       sizeof(void *), spv_arg_kind::storage_buffer};
         parse_data->_code_obj->add_kernel_arg(kernel, std::move(arg));
         break;
       }

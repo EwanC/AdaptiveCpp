@@ -125,7 +125,8 @@ enum class spv_arg_kind {
   pod_pushconstant,
   pointer_ubo,
   pointer_pushconstant,
-  local
+  local,
+  storage_buffer // Pointer bound as a storage buffer (logical addressing)
 };
 
 struct spv_kernel_argument {
@@ -135,9 +136,13 @@ struct spv_kernel_argument {
   uint32_t _offset;
   uint32_t _size;
   spv_arg_kind _kind;
+  // For a hidden byte offset argument, the position of the storage buffer
+  // pointer argument it is the offset of, otherwise -1.
+  int32_t _offset_for = -1;
 
   bool is_push_constant() const;
   bool is_uniform() const;
+  bool is_storage_buffer() const { return _kind == spv_arg_kind::storage_buffer; }
 
   friend std::ostream &operator<<(std::ostream &stream,
                                   const spv_kernel_argument &arg);
@@ -168,6 +173,7 @@ public:
   const std::vector<UniformArg> &get_uniform_args() const {
     return _uniform_args;
   }
+  bool has_storage_buffer_args() const { return _num_storage_args != 0; }
   vk_kernel_uniform_descriptors &create_kernel_descriptors();
 
   size_t get_push_constants_size() const;
@@ -189,6 +195,7 @@ private:
   std::vector<size_t> _reqd_wg_size;
   std::vector<spv_kernel_argument> _args;
   std::vector<UniformArg> _uniform_args;
+  unsigned _num_storage_args = 0;
 
   vk::raii::DescriptorPool _desc_pool;
   vk::raii::DescriptorSetLayout _desc_set_layout;
@@ -199,6 +206,8 @@ struct spv_reflection_data {
   uint32_t _uint_id = 0; // We only need to care about parsing uint constants
   std::unordered_map<uint32_t, uint32_t> _constants;
   std::unordered_map<uint32_t, std::string> _strings;
+  // ArgumentInfo result id to argument name
+  std::unordered_map<uint32_t, std::string> _arg_names;
   vk_executable_object *_code_obj;
   std::vector<spv::Capability> _caps;
 };
